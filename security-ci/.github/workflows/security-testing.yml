@@ -1,0 +1,107 @@
+name: Security Testing Suite
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  schedule:
+    - cron: '0 2 * * 1'  # Weekly security scan
+
+env:
+  PYTHON_VERSION: '3.9'
+  REQUEST_TIMEOUT: 15
+  HIGH_RISK_THRESHOLD: 0
+  MEDIUM_RISK_THRESHOLD: 3
+
+jobs:
+  security-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+    
+    - name: Set up Python
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ env.PYTHON_VERSION }}
+    
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install requests urllib3
+    
+    - name: Wait for deployment (if needed)
+      if: github.event_name == 'push'
+      run: |
+        echo "Waiting for deployment to be ready..."
+        sleep 30
+    
+    - name: Run Security Tests
+      id: security-scan
+      run: |
+        python security-ci/security_test_suite.py \
+          --target "${{ secrets.TEST_TARGET_URL }}" \
+          --timeout ${{ env.REQUEST_TIMEOUT }} \
+          --high-threshold ${{ env.HIGH_RISK_THRESHOLD }} \
+          --medium-threshold ${{ env.MEDIUM_RISK_THRESHOLD }}
+      continue-on-error: true
+    
+    - name: Upload Security Report
+      uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: security-report-${{ github.run_number }}
+        path: security-test-report.json
+        retention-days: 30
+    
+    - name: Comment PR with Results
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          try {
+            const report = JSON.parse(fs.readFileSync('security-test-report.json', 'utf8'));
+            const summary = report.summary;
+            
+            const comment = `## 🔒 Security Test Results
+            
+            **Target:** \`${{ secrets.TEST_TARGET_URL }}\`
+            **Timestamp:** ${report.scan_info.timestamp}
+            
+            ### Summary
+            - 🎯 **Endpoints tested:** ${report.scan_info.endpoints_tested}
+            - 🚨 **Total vulnerabilities:** ${summary.total_vulnerabilities}
+            - 🔴 **High risk:** ${summary.high_risk}
+            - 🟡 **Medium risk:** ${summary.medium_risk}
+            - 🟢 **Low risk:** ${summary.low_risk}
+            
+            ### Status
+            ${summary.high_risk > 0 ? '❌ **FAILED** - High risk vulnerabilities found!' : 
+              summary.medium_risk > 3 ? '⚠️ **WARNING** - Medium risk vulnerabilities exceed threshold' : 
+              '✅ **PASSED** - No critical security issues detected'}
+            
+            📊 [View detailed report in artifacts](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+          } catch (error) {
+            console.log('Could not read security report:', error);
+          }
+    
+    - name: Fail job if security issues found
+      if: steps.security-scan.outcome == 'failure'
+      run: |
+        echo "Security scan failed - check the report for details"
+        exit 1
+    
+    - name: Security scan passed
+      if: steps.security-scan.outcome == 'success'
+      run: |
+        echo "✅ Security scan passed all thresholds"
